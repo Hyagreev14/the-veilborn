@@ -1,0 +1,163 @@
+import groovy.json.JsonSlurper
+
+def veilbornDataRoot = file('src/main/resources/data/veilborn')
+def allDataRoot = file('src/main/resources/data')
+
+tasks.register('validateWorldgen') {
+    group = 'verification'
+    description = 'Validates The Veilborn world-generation JSON and its internal resource references.'
+
+    inputs.dir(veilbornDataRoot)
+
+    doLast {
+        if (!veilbornDataRoot.isDirectory()) {
+            throw new GradleException("World-generation data directory is missing: ${veilbornDataRoot}")
+        }
+
+        def parser = new JsonSlurper()
+        def jsonFiles = fileTree(veilbornDataRoot).matching {
+            include '**/*.json'
+        }.files.sort { it.path }
+
+        if (jsonFiles.isEmpty()) {
+            throw new GradleException('No Veilborn JSON data files were found.')
+        }
+
+        def parsed = [:]
+        jsonFiles.each { jsonFile ->
+            try {
+                parsed[jsonFile.canonicalFile] = parser.parse(jsonFile)
+            } catch (Exception exception) {
+                throw new GradleException("Invalid JSON in ${jsonFile}: ${exception.message}", exception)
+            }
+        }
+
+        def resolveDataResource = { String identifier, String resourceDirectory ->
+            def parts = identifier.split(':', 2)
+            if (parts.length != 2 || parts.any { it.isEmpty() }) {
+                throw new GradleException("Invalid resource identifier: '${identifier}'")
+            }
+
+            def namespace = parts[0]
+            def path = parts[1]
+            new File(allDataRoot, "${namespace}/${resourceDirectory}/${path}.json")
+        }
+
+        def dimensionFile = new File(veilbornDataRoot, 'dimension/the_veilborn.json')
+        def dimension = parsed[dimensionFile.canonicalFile]
+        if (!(dimension instanceof Map)) {
+            throw new GradleException('The Veilborn dimension definition is missing or is not a JSON object.')
+        }
+
+        if (dimension.type != 'minecraft:overworld') {
+            throw new GradleException("Unexpected dimension type '${dimension.type}'. Review the dimension-type decision before changing it.")
+        }
+
+        def generator = dimension.generator
+        if (!(generator instanceof Map) || generator.type != 'minecraft:noise') {
+            throw new GradleException('The Veilborn dimension must use a minecraft:noise generator.')
+        }
+
+        def noiseSettingsId = generator.settings
+        if (!(noiseSettingsId instanceof String)) {
+            throw new GradleException('The dimension generator is missing its noise-settings resource identifier.')
+        }
+
+        def noiseSettingsFile = resolveDataResource(noiseSettingsId, 'worldgen/noise_settings')
+        if (!noiseSettingsFile.isFile()) {
+            throw new GradleException("Missing noise-settings resource '${noiseSettingsId}' (${noiseSettingsFile}).")
+        }
+
+        def noiseSettings = parsed[noiseSettingsFile.canonicalFile]
+        if (!(noiseSettings instanceof Map)) {
+            throw new GradleException("Noise settings '${noiseSettingsId}' must contain a JSON object.")
+        }
+
+        def noiseBounds = noiseSettings.noise
+        if (!(noiseBounds instanceof Map) ||
+            !(noiseBounds.min_y instanceof Number) ||
+            !(noiseBounds.height instanceof Number) ||
+            noiseBounds.height <= 0 ||
+            noiseBounds.min_y % 16 != 0 ||
+            noiseBounds.height % 16 != 0) {
+            throw new GradleException("Noise settings '${noiseSettingsId}' must define a positive height and a min_y aligned to 16-block sections.")
+        }
+
+        def biomeEntries = generator.biome_source?.biomes
+        if (!(biomeEntries instanceof List) || biomeEntries.isEmpty()) {
+            throw new GradleException('The multi-noise biome source must contain at least one biome entry.')
+        }
+
+        def referencedBiomeIds = [] as Set
+        biomeEntries.eachWithIndex { entry, index ->
+            def biomeId = entry?.biome
+            if (!(biomeId instanceof String)) {
+                throw new GradleException("Biome source entry ${index} is missing its biome identifier.")
+            }
+
+            def biomeFile = resolveDataResource(biomeId, 'worldgen/biome')
+            if (!biomeFile.isFile()) {
+                throw new GradleException("Biome source references missing biome '${biomeId}' (${biomeFile}).")
+            }
+            referencedBiomeIds.add(biomeId)
+
+            def parameters = entry.parameters
+            if (!(parameters instanceof Map)) {
+                throw new GradleException("Biome source entry '${biomeId}' is missing its climate parameters.")
+            }
+
+            ['temperature', 'humidity', 'continentalness', 'erosion', 'weirdness'].each { climateKey ->
+                def range = parameters[climateKey]
+                if (!(range instanceof List) || range.size() != 2 ||
+                    !(range[0] instanceof Number) || !(range[1] instanceof Number) ||
+                    range[0] > range[1]) {
+                    throw new GradleException("Biome '${biomeId}' has an invalid '${climateKey}' range.")
+                }
+            }
+
+            ['depth', 'offset'].each { scalarKey ->
+                if (!(parameters[scalarKey] instanceof Number)) {
+                    throw new GradleException("Biome '${biomeId}' is missing numeric '${scalarKey}' climate data.")
+                }
+            }
+        }
+
+        def biomeDirectory = new File(veilbornDataRoot, 'worldgen/biome')
+        def availableBiomeIds = fileTree(biomeDirectory).matching {
+            include '*.json'
+        }.files.collect { "veilborn:${it.name - '.json'}" } as Set
+
+        if (referencedBiomeIds != availableBiomeIds) {
+            def unreferenced = availableBiomeIds - referencedBiomeIds
+            def missing = referencedBiomeIds - availableBiomeIds
+            throw new GradleException("Biome registry mismatch. Unreferenced files: ${unreferenced}; missing files: ${missing}.")
+        }
+
+        def referencedNoiseIds = [] as Set
+        def collectNoiseReferences
+        collectNoiseReferences = { value ->
+            if (value instanceof Map) {
+                if (value.type == 'minecraft:noise' && value.noise instanceof String) {
+                    referencedNoiseIds.add(value.noise)
+                }
+                value.values().each { child -> collectNoiseReferences(child) }
+            } else if (value instanceof List) {
+                value.each { child -> collectNoiseReferences(child) }
+            }
+        }
+        collectNoiseReferences(noiseSettings)
+
+        referencedNoiseIds.each { noiseId ->
+            def noiseFile = resolveDataResource(noiseId, 'worldgen/noise')
+            if (!noiseFile.isFile()) {
+                throw new GradleException("Noise settings reference missing noise definition '${noiseId}' (${noiseFile}).")
+            }
+        }
+
+        logger.lifecycle("Veilborn worldgen validation passed: ${jsonFiles.size()} JSON files, ${referencedBiomeIds.size()} biomes, ${referencedNoiseIds.size()} noise definitions.")
+    }
+}
+
+tasks.named('build') {
+    dependsOn tasks.named('validateWorldgen')
+}

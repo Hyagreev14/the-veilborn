@@ -39,3 +39,6 @@ jar {
         rename { "${it}_${project.base.archivesName.get()}" }
     }
 }
+
+// Keep data-driven dimension resources internally consistent on every build.
+apply from: 'gradle/worldgen-validation.gradle'
